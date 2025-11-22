@@ -1,207 +1,194 @@
-"""Gemini-powered query analyzer for BigQuery performance."""
+"""Query analyzer using Gemini for intelligent analysis."""
 
+import json
 from dataclasses import dataclass
 from typing import Optional
 
 import google.generativeai as genai
-from google.api_core import exceptions as gcp_exceptions
 
-from .scanner import QueryInfo
+from .recommender import Recommender, Recommendation, format_recommendations
 
 
 @dataclass
 class QueryAnalysis:
-    """Analysis results for a BigQuery query."""
-    job_id: str
-    summary: str
-    bottlenecks: list[str]
-    recommendations: list[str]
-    estimated_improvement: Optional[str] = None
-    rewritten_query: Optional[str] = None
+    """Results of analyzing a slow query."""
+    query_id: str
+    query_text: str
+    execution_time_ms: float
+    bytes_processed: int
+    bottleneck_summary: str
+    detailed_explanation: str
+    recommendations: list[Recommendation]
+    raw_execution_details: dict
 
-
-class AnalyzerError(Exception):
-    """Custom exception for analyzer errors."""
-    pass
+    def to_dict(self) -> dict:
+        """Convert analysis to dictionary."""
+        return {
+            "query_id": self.query_id,
+            "query_text": self.query_text,
+            "execution_time_ms": self.execution_time_ms,
+            "bytes_processed": self.bytes_processed,
+            "bottleneck_summary": self.bottleneck_summary,
+            "detailed_explanation": self.detailed_explanation,
+            "recommendations": [r.to_dict() for r in self.recommendations],
+        }
 
 
 class QueryAnalyzer:
-    """Analyzes BigQuery queries using Gemini."""
-    
-    DEFAULT_MODEL = "gemini-1.5-flash"
-    
-    def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None):
-        """Initialize the analyzer.
+    """Analyzes BigQuery queries using Gemini for intelligent insights."""
+
+    def __init__(self, gemini_api_key: str, model_name: str = "gemini-1.5-flash"):
+        """Initialize the analyzer with Gemini API credentials.
         
         Args:
-            model_name: Gemini model to use (default: gemini-1.5-flash)
-            api_key: Optional API key (uses default credentials if not provided)
+            gemini_api_key: API key for Gemini.
+            model_name: Gemini model to use for analysis.
         """
-        self.model_name = model_name or self.DEFAULT_MODEL
-        
-        if api_key:
-            genai.configure(api_key=api_key)
-        
-        try:
-            self.model = genai.GenerativeModel(self.model_name)
-        except Exception as e:
-            raise AnalyzerError(f"Failed to initialize Gemini model: {e}")
-    
-    def _format_bytes(self, bytes_value: int) -> str:
-        """Format bytes into human-readable string."""
-        if bytes_value == 0:
-            return "0 B"
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB', 'PB']:
-            if abs(bytes_value) < 1024.0:
-                return f"{bytes_value:.2f} {unit}"
-            bytes_value /= 1024.0
-        return f"{bytes_value:.2f} PB"
-    
-    def _format_duration(self, seconds: float) -> str:
-        """Format duration into human-readable string."""
-        if seconds < 60:
-            return f"{seconds:.1f} seconds"
-        elif seconds < 3600:
-            minutes = seconds / 60
-            return f"{minutes:.1f} minutes"
-        else:
-            hours = seconds / 3600
-            return f"{hours:.1f} hours"
-    
-    def _build_analysis_prompt(self, query_info: QueryInfo) -> str:
-        """Build the prompt for query analysis."""
-        # Handle missing or zero values gracefully
-        bytes_processed = self._format_bytes(query_info.total_bytes_processed)
-        bytes_billed = self._format_bytes(query_info.total_bytes_billed)
-        duration = self._format_duration(query_info.duration_seconds)
-        slot_seconds = query_info.total_slot_ms / 1000 if query_info.total_slot_ms else 0
-        
-        tables_str = ", ".join(query_info.referenced_tables) if query_info.referenced_tables else "No tables referenced"
-        
-        prompt = f"""Analyze this BigQuery query for performance issues and provide optimization recommendations.
+        genai.configure(api_key=gemini_api_key)
+        self.model = genai.GenerativeModel(model_name)
+        self.recommender = Recommender()
 
-QUERY:
-```sql
-{query_info.query if query_info.query else 'Query text not available'}
-```
-
-EXECUTION STATISTICS:
-- Duration: {duration}
-- Bytes Processed: {bytes_processed}
-- Bytes Billed: {bytes_billed}
-- Slot Time: {slot_seconds:.1f} seconds
-- Cache Hit: {query_info.cache_hit}
-- Referenced Tables: {tables_str}
-"""
-        
-        if query_info.error_message:
-            prompt += f"- Error: {query_info.error_message}\n"
-        
-        prompt += """
-Please provide:
-1. A brief summary of what this query does and its performance characteristics
-2. Identified bottlenecks (list each one)
-3. Specific optimization recommendations (list each one)
-4. Estimated improvement potential (e.g., "Could reduce bytes scanned by 80%")
-5. If applicable, a rewritten version of the query with optimizations applied
-
-Format your response as follows:
-SUMMARY: <summary>
-BOTTLENECKS:
-- <bottleneck 1>
-- <bottleneck 2>
-RECOMMENDATIONS:
-- <recommendation 1>
-- <recommendation 2>
-ESTIMATED IMPROVEMENT: <improvement>
-REWRITTEN QUERY:
-```sql
-<rewritten query or "N/A" if no changes needed>
-```
-"""
-        return prompt
-    
-    def analyze(self, query_info: QueryInfo) -> QueryAnalysis:
-        """Analyze a query and provide recommendations.
+    def analyze_query(
+        self,
+        query_id: str,
+        query_text: str,
+        execution_details: dict,
+    ) -> QueryAnalysis:
+        """Analyze a slow query and provide optimization insights.
         
         Args:
-            query_info: Query information from the scanner
+            query_id: Unique identifier for the query.
+            query_text: The SQL query text.
+            execution_details: Execution statistics from BigQuery.
             
         Returns:
-            QueryAnalysis with bottlenecks and recommendations
+            QueryAnalysis with bottleneck explanation and recommendations.
         """
-        if not query_info.query:
-            return QueryAnalysis(
-                job_id=query_info.job_id,
-                summary="Query text not available for analysis",
-                bottlenecks=["Cannot analyze without query text"],
-                recommendations=["Ensure query text is captured in INFORMATION_SCHEMA"],
-            )
+        # Extract key metrics
+        execution_time_ms = execution_details.get("total_elapsed_time_ms", 0)
+        bytes_processed = execution_details.get("total_bytes_processed", 0)
         
-        prompt = self._build_analysis_prompt(query_info)
+        # Get AI-powered analysis
+        bottleneck_summary, detailed_explanation = self._get_gemini_analysis(
+            query_text, execution_details
+        )
         
-        try:
-            response = self.model.generate_content(prompt)
-            response_text = response.text
-        except gcp_exceptions.ResourceExhausted as e:
-            raise AnalyzerError(f"API quota exceeded: {e}")
-        except gcp_exceptions.InvalidArgument as e:
-            raise AnalyzerError(f"Invalid request to Gemini API: {e}")
-        except Exception as e:
-            raise AnalyzerError(f"Failed to generate analysis: {e}")
+        # Extract table references from query
+        table_refs = self._extract_table_refs(query_text)
         
-        return self._parse_response(query_info.job_id, response_text)
-    
-    def _parse_response(self, job_id: str, response_text: str) -> QueryAnalysis:
-        """Parse the Gemini response into structured analysis."""
-        summary = ""
-        bottlenecks = []
-        recommendations = []
-        estimated_improvement = None
-        rewritten_query = None
-        
-        lines = response_text.split("\n")
-        current_section = None
-        query_lines = []
-        in_query_block = False
-        
-        for line in lines:
-            line_stripped = line.strip()
-            
-            if line_stripped.startswith("SUMMARY:"):
-                summary = line_stripped[8:].strip()
-                current_section = "summary"
-            elif line_stripped == "BOTTLENECKS:":
-                current_section = "bottlenecks"
-            elif line_stripped == "RECOMMENDATIONS:":
-                current_section = "recommendations"
-            elif line_stripped.startswith("ESTIMATED IMPROVEMENT:"):
-                estimated_improvement = line_stripped[21:].strip()
-                current_section = "improvement"
-            elif line_stripped == "REWRITTEN QUERY:":
-                current_section = "rewritten"
-            elif line_stripped.startswith("```sql"):
-                in_query_block = True
-            elif line_stripped == "```" and in_query_block:
-                in_query_block = False
-                if query_lines:
-                    rewritten_query = "\n".join(query_lines).strip()
-                    if rewritten_query.upper() == "N/A":
-                        rewritten_query = None
-            elif in_query_block:
-                query_lines.append(line)
-            elif line_stripped.startswith("- ") and current_section == "bottlenecks":
-                bottlenecks.append(line_stripped[2:])
-            elif line_stripped.startswith("- ") and current_section == "recommendations":
-                recommendations.append(line_stripped[2:])
-            elif current_section == "summary" and line_stripped and not summary:
-                summary = line_stripped
+        # Generate rule-based recommendations
+        recommendations = self.recommender.generate_recommendations(
+            query_text, table_refs, execution_details
+        )
         
         return QueryAnalysis(
-            job_id=job_id,
-            summary=summary or "Analysis completed",
-            bottlenecks=bottlenecks or ["No specific bottlenecks identified"],
-            recommendations=recommendations or ["No specific recommendations"],
-            estimated_improvement=estimated_improvement,
-            rewritten_query=rewritten_query,
+            query_id=query_id,
+            query_text=query_text,
+            execution_time_ms=execution_time_ms,
+            bytes_processed=bytes_processed,
+            bottleneck_summary=bottleneck_summary,
+            detailed_explanation=detailed_explanation,
+            recommendations=recommendations,
+            raw_execution_details=execution_details,
         )
+
+    def _get_gemini_analysis(
+        self,
+        query_text: str,
+        execution_details: dict,
+    ) -> tuple[str, str]:
+        """Use Gemini to analyze query and explain bottlenecks.
+        
+        Returns:
+            Tuple of (bottleneck_summary, detailed_explanation).
+        """
+        prompt = f"""Analyze this BigQuery query and its execution statistics to identify performance bottlenecks.
+
+Query:
+```sql
+{query_text}
+```
+
+Execution Statistics:
+{json.dumps(execution_details, indent=2, default=str)}
+
+Provide your analysis in the following JSON format:
+{{
+    "bottleneck_summary": "A one-sentence summary of the main performance issue",
+    "detailed_explanation": "A detailed explanation of why the query is slow, what operations are expensive, and the root causes of performance issues"
+}}
+
+Focus on:
+1. Data scan volume and efficiency
+2. Join operations and their costs
+3. Aggregation and grouping overhead
+4. Potential data skew issues
+5. Subquery and CTE efficiency
+
+Respond with only the JSON, no additional text."""
+
+        try:
+            response = self.model.generate_content(prompt)
+            result = json.loads(response.text)
+            return (
+                result.get("bottleneck_summary", "Unable to determine bottleneck"),
+                result.get("detailed_explanation", "Analysis not available"),
+            )
+        except (json.JSONDecodeError, KeyError) as e:
+            return (
+                "Error parsing Gemini response",
+                f"Failed to analyze query: {str(e)}",
+            )
+        except Exception as e:
+            return (
+                "Analysis unavailable",
+                f"Error during analysis: {str(e)}",
+            )
+
+    def _extract_table_refs(self, query_text: str) -> list[str]:
+        """Extract table references from query text.
+        
+        This is a simple extraction - in production you'd use a SQL parser.
+        """
+        import re
+        
+        # Match patterns like `project.dataset.table` or dataset.table
+        pattern = r'(?:FROM|JOIN)\s+`?([\w-]+(?:\.[\w-]+){1,2})`?'
+        matches = re.findall(pattern, query_text, re.IGNORECASE)
+        
+        return list(set(matches))
+
+    def format_analysis_report(self, analysis: QueryAnalysis) -> str:
+        """Format analysis as a readable report."""
+        lines = [
+            "# Query Analysis Report",
+            "",
+            f"**Query ID:** {analysis.query_id}",
+            f"**Execution Time:** {analysis.execution_time_ms:,.0f} ms",
+            f"**Data Processed:** {analysis.bytes_processed / 1024**3:.2f} GB",
+            "",
+            "## Query",
+            "```sql",
+            analysis.query_text[:500] + ("..." if len(analysis.query_text) > 500 else ""),
+            "```",
+            "",
+            "## Bottleneck Summary",
+            analysis.bottleneck_summary,
+            "",
+            "## Detailed Analysis",
+            analysis.detailed_explanation,
+            "",
+            format_recommendations(analysis.recommendations),
+        ]
+        
+        return "\n".join(lines)
+
+    async def analyze_query_async(
+        self,
+        query_id: str,
+        query_text: str,
+        execution_details: dict,
+    ) -> QueryAnalysis:
+        """Async version of analyze_query for use with ADK agents."""
+        # For now, wrap sync method - can be made truly async later
+        return self.analyze_query(query_id, query_text, execution_details)
