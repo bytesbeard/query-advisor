@@ -10,235 +10,207 @@ from google.api_core import exceptions as gcp_exceptions
 
 @dataclass
 class QueryInfo:
-    """Information about a BigQuery job."""
+    """Information about a slow query."""
     job_id: str
-    query: str
+    project_id: str
     user_email: str
+    query_text: str
     start_time: datetime
     end_time: datetime
     total_bytes_processed: int
     total_slot_ms: int
     duration_seconds: float
-    project_id: str
-    referenced_tables: list[str]
-    error_message: Optional[str] = None
-    cache_hit: bool = False
-    total_bytes_billed: int = 0
+    cache_hit: bool
+    error_result: Optional[str] = None
+    
+    @property
+    def duration_formatted(self) -> str:
+        """Return human-readable duration."""
+        if self.duration_seconds < 60:
+            return f"{self.duration_seconds:.1f}s"
+        elif self.duration_seconds < 3600:
+            minutes = self.duration_seconds / 60
+            return f"{minutes:.1f}m"
+        else:
+            hours = self.duration_seconds / 3600
+            return f"{hours:.1f}h"
+    
+    @property
+    def bytes_processed_formatted(self) -> str:
+        """Return human-readable bytes processed."""
+        bytes_val = self.total_bytes_processed
+        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+            if bytes_val < 1024:
+                return f"{bytes_val:.1f} {unit}"
+            bytes_val /= 1024
+        return f"{bytes_val:.1f} PB"
 
 
-class QueryScannerError(Exception):
-    """Custom exception for scanner errors."""
-    pass
-
-
-class QueryScanner:
+class SlowQueryScanner:
     """Scans BigQuery INFORMATION_SCHEMA for slow queries."""
     
     def __init__(
         self,
         project_id: str,
-        region: str = "us",
         duration_threshold_seconds: float = 30.0,
         lookback_hours: int = 24,
+        region: str = "us"
     ):
-        """Initialize the scanner.
-        
-        Args:
-            project_id: GCP project ID to scan
-            region: BigQuery region (default: us)
-            duration_threshold_seconds: Minimum query duration to include
-            lookback_hours: How far back to scan for queries
-        """
         self.project_id = project_id
-        self.region = region
         self.duration_threshold_seconds = duration_threshold_seconds
         self.lookback_hours = lookback_hours
-        self._client: Optional[bigquery.Client] = None
-    
-    @property
-    def client(self) -> bigquery.Client:
-        """Lazy initialization of BigQuery client."""
-        if self._client is None:
-            try:
-                self._client = bigquery.Client(project=self.project_id)
-            except Exception as e:
-                raise QueryScannerError(f"Failed to initialize BigQuery client: {e}")
-        return self._client
+        self.region = region
+        self.client = bigquery.Client(project=project_id)
     
     def scan(self, limit: int = 100) -> list[QueryInfo]:
-        """Scan for slow queries.
-        
-        Args:
-            limit: Maximum number of queries to return
-            
-        Returns:
-            List of QueryInfo objects for slow queries
-        """
-        lookback_time = datetime.utcnow() - timedelta(hours=self.lookback_hours)
-        
+        """Scan for slow queries in the configured time window."""
         query = f"""
         SELECT
             job_id,
-            query,
+            project_id,
             user_email,
+            query,
             start_time,
             end_time,
             total_bytes_processed,
             total_slot_ms,
             TIMESTAMP_DIFF(end_time, start_time, SECOND) as duration_seconds,
-            project_id,
-            referenced_tables,
-            error_result.message as error_message,
             cache_hit,
-            total_bytes_billed
+            error_result
         FROM
-            `{self.project_id}.region-{self.region}.INFORMATION_SCHEMA.JOBS_BY_PROJECT`
+            `{self.project_id}.region-{self.region}.INFORMATION_SCHEMA.JOBS`
         WHERE
             job_type = 'QUERY'
             AND state = 'DONE'
-            AND creation_time >= @lookback_time
-            AND TIMESTAMP_DIFF(end_time, start_time, SECOND) >= @duration_threshold
+            AND creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {self.lookback_hours} HOUR)
+            AND TIMESTAMP_DIFF(end_time, start_time, SECOND) > {self.duration_threshold_seconds}
+            AND query IS NOT NULL
+            AND start_time IS NOT NULL
+            AND end_time IS NOT NULL
         ORDER BY
             duration_seconds DESC
-        LIMIT @limit
+        LIMIT {limit}
+        """
+        
+        try:
+            results = self.client.query(query).result()
+        except gcp_exceptions.NotFound as e:
+            raise ValueError(
+                f"Could not access INFORMATION_SCHEMA for project '{self.project_id}' "
+                f"in region '{self.region}'. Verify the project and region are correct."
+            ) from e
+        except gcp_exceptions.PermissionDenied as e:
+            raise PermissionError(
+                f"Permission denied accessing INFORMATION_SCHEMA. "
+                f"Ensure you have 'bigquery.jobs.list' permission on project '{self.project_id}'."
+            ) from e
+        
+        queries = []
+        for row in results:
+            # Skip rows with missing critical data
+            if row.start_time is None or row.end_time is None:
+                continue
+            
+            # Handle potentially missing statistics
+            total_bytes = row.total_bytes_processed
+            if total_bytes is None:
+                total_bytes = 0
+            
+            total_slot_ms = row.total_slot_ms
+            if total_slot_ms is None:
+                total_slot_ms = 0
+            
+            duration = row.duration_seconds
+            if duration is None:
+                # Calculate from timestamps if not provided
+                duration = (row.end_time - row.start_time).total_seconds()
+            
+            cache_hit = row.cache_hit
+            if cache_hit is None:
+                cache_hit = False
+            
+            error_result = None
+            if row.error_result is not None:
+                try:
+                    error_result = str(row.error_result)
+                except Exception:
+                    error_result = "Unknown error"
+            
+            query_info = QueryInfo(
+                job_id=row.job_id,
+                project_id=row.project_id or self.project_id,
+                user_email=row.user_email or "unknown",
+                query_text=row.query or "",
+                start_time=row.start_time,
+                end_time=row.end_time,
+                total_bytes_processed=total_bytes,
+                total_slot_ms=total_slot_ms,
+                duration_seconds=float(duration),
+                cache_hit=cache_hit,
+                error_result=error_result
+            )
+            queries.append(query_info)
+        
+        return queries
+    
+    def get_query_by_job_id(self, job_id: str) -> Optional[QueryInfo]:
+        """Retrieve a specific query by its job ID."""
+        query = f"""
+        SELECT
+            job_id,
+            project_id,
+            user_email,
+            query,
+            start_time,
+            end_time,
+            total_bytes_processed,
+            total_slot_ms,
+            TIMESTAMP_DIFF(end_time, start_time, SECOND) as duration_seconds,
+            cache_hit,
+            error_result
+        FROM
+            `{self.project_id}.region-{self.region}.INFORMATION_SCHEMA.JOBS`
+        WHERE
+            job_id = @job_id
+        LIMIT 1
         """
         
         job_config = bigquery.QueryJobConfig(
             query_parameters=[
-                bigquery.ScalarQueryParameter(
-                    "lookback_time", "TIMESTAMP", lookback_time
-                ),
-                bigquery.ScalarQueryParameter(
-                    "duration_threshold", "FLOAT64", self.duration_threshold_seconds
-                ),
-                bigquery.ScalarQueryParameter("limit", "INT64", limit),
+                bigquery.ScalarQueryParameter("job_id", "STRING", job_id)
             ]
         )
         
         try:
             results = self.client.query(query, job_config=job_config).result()
-        except gcp_exceptions.Forbidden as e:
-            raise QueryScannerError(
-                f"Permission denied accessing INFORMATION_SCHEMA. "
-                f"Ensure the service account has bigquery.jobs.list permission: {e}"
-            )
-        except gcp_exceptions.NotFound as e:
-            raise QueryScannerError(
-                f"INFORMATION_SCHEMA not found. Check project ID and region: {e}"
-            )
-        except Exception as e:
-            raise QueryScannerError(f"Failed to query INFORMATION_SCHEMA: {e}")
-        
-        queries = []
-        for row in results:
-            try:
-                # Handle potentially missing or null fields
-                referenced_tables = []
-                if row.referenced_tables:
-                    for table in row.referenced_tables:
-                        if table and hasattr(table, 'project_id'):
-                            table_ref = f"{table.project_id}.{table.dataset_id}.{table.table_id}"
-                            referenced_tables.append(table_ref)
-                
-                # Safely extract numeric fields with defaults
-                total_bytes_processed = row.total_bytes_processed or 0
-                total_slot_ms = row.total_slot_ms or 0
-                total_bytes_billed = row.total_bytes_billed or 0
-                duration_seconds = row.duration_seconds or 0.0
-                
-                query_info = QueryInfo(
-                    job_id=row.job_id,
-                    query=row.query or "",
-                    user_email=row.user_email or "unknown",
-                    start_time=row.start_time,
-                    end_time=row.end_time,
-                    total_bytes_processed=total_bytes_processed,
-                    total_slot_ms=total_slot_ms,
-                    duration_seconds=duration_seconds,
-                    project_id=row.project_id,
-                    referenced_tables=referenced_tables,
-                    error_message=row.error_message,
-                    cache_hit=row.cache_hit or False,
-                    total_bytes_billed=total_bytes_billed,
-                )
-                queries.append(query_info)
-            except Exception as e:
-                # Log and skip malformed rows rather than failing entirely
-                print(f"Warning: Skipping malformed query row {row.job_id}: {e}")
-                continue
-        
-        return queries
-    
-    def get_query_by_id(self, job_id: str) -> Optional[QueryInfo]:
-        """Get details for a specific query by job ID.
-        
-        Args:
-            job_id: The BigQuery job ID
-            
-        Returns:
-            QueryInfo if found, None otherwise
-        """
-        query = f"""
-        SELECT
-            job_id,
-            query,
-            user_email,
-            start_time,
-            end_time,
-            total_bytes_processed,
-            total_slot_ms,
-            TIMESTAMP_DIFF(end_time, start_time, SECOND) as duration_seconds,
-            project_id,
-            referenced_tables,
-            error_result.message as error_message,
-            cache_hit,
-            total_bytes_billed
-        FROM
-            `{self.project_id}.region-{self.region}.INFORMATION_SCHEMA.JOBS_BY_PROJECT`
-        WHERE
-            job_id = @job_id
-        """
-        
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ScalarQueryParameter("job_id", "STRING", job_id),
-            ]
-        )
-        
-        try:
-            results = list(self.client.query(query, job_config=job_config).result())
-        except gcp_exceptions.Forbidden as e:
-            raise QueryScannerError(f"Permission denied: {e}")
-        except Exception as e:
-            raise QueryScannerError(f"Failed to fetch query details: {e}")
-        
-        if not results:
+        except gcp_exceptions.NotFound:
+            return None
+        except gcp_exceptions.PermissionDenied:
             return None
         
-        row = results[0]
-        
-        try:
-            referenced_tables = []
-            if row.referenced_tables:
-                for table in row.referenced_tables:
-                    if table and hasattr(table, 'project_id'):
-                        table_ref = f"{table.project_id}.{table.dataset_id}.{table.table_id}"
-                        referenced_tables.append(table_ref)
+        for row in results:
+            # Handle missing timestamps
+            if row.start_time is None or row.end_time is None:
+                return None
+            
+            total_bytes = row.total_bytes_processed or 0
+            total_slot_ms = row.total_slot_ms or 0
+            duration = row.duration_seconds
+            if duration is None:
+                duration = (row.end_time - row.start_time).total_seconds()
             
             return QueryInfo(
                 job_id=row.job_id,
-                query=row.query or "",
+                project_id=row.project_id or self.project_id,
                 user_email=row.user_email or "unknown",
+                query_text=row.query or "",
                 start_time=row.start_time,
                 end_time=row.end_time,
-                total_bytes_processed=row.total_bytes_processed or 0,
-                total_slot_ms=row.total_slot_ms or 0,
-                duration_seconds=row.duration_seconds or 0.0,
-                project_id=row.project_id,
-                referenced_tables=referenced_tables,
-                error_message=row.error_message,
+                total_bytes_processed=total_bytes,
+                total_slot_ms=total_slot_ms,
+                duration_seconds=float(duration),
                 cache_hit=row.cache_hit or False,
-                total_bytes_billed=row.total_bytes_billed or 0,
+                error_result=str(row.error_result) if row.error_result else None
             )
-        except Exception as e:
-            raise QueryScannerError(f"Failed to parse query details: {e}")
+        
+        return None
