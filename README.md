@@ -4,4 +4,4 @@ A BigQuery performance analyzer that uses Gemini to diagnose slow queries and re
 
 ## Updates
 
-Commit 5
+Commit 6
